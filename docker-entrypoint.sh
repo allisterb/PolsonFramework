@@ -13,11 +13,9 @@ set -eu
 # `AddEnvironmentVariables`. `orchestrator/credentials.py` documents why that single home is
 # deliberate: two halves of one studio must not be able to authenticate as different identities.
 #
-# So the file has to exist, and it must not be in an image layer. Cloud Run injects the secret as
-# an environment variable and this writes it out at start, into a file mode 600 owned by the
-# process that reads it.
-#
-#     gcloud run deploy ... --set-secrets POLSON_AGENT_PLATFORM_KEY=polson-agent-key:latest
+# So the file has to exist, and it must not be in an image layer. The host passes the key as an
+# environment variable (`docker run -e POLSON_AGENT_PLATFORM_KEY=...`, or a secret store's injection)
+# and this writes it out at start, into a file mode 600 owned by the process that reads it.
 #
 # The Python side reads the same value under the names google-genai expects, so one secret feeds
 # both halves and they cannot disagree.
@@ -26,11 +24,10 @@ CLI_SETTINGS="/app/bin/cli/appsettings.json"
 # ---------------------------------------------------------------------------------------------
 # 1a. Credentials, normalised before anything reads them.
 # ---------------------------------------------------------------------------------------------
-# **Secret Manager stores bytes verbatim and neither it nor gcloud trims anything**, so a secret
-# created interactively very often carries a trailing newline: `polson-agent-key` measured **55
-# bytes for a 54-character key**, because the console recipe is paste, Enter, Ctrl-Z, Enter — and
-# that Enter is in the value. It has always worked only because the model client happens to tolerate
-# trailing whitespace, which is not a guarantee anyone gave us.
+# **A secret store keeps bytes verbatim**, so a key pasted in interactively very often carries the
+# trailing newline of the Enter that ended the paste, and an env file written on Windows a CR. That
+# works only while the model client happens to tolerate trailing whitespace, which is not a guarantee
+# anyone gave us.
 #
 # Normalised **once, here**, rather than at each use, because the two halves of the studio read the
 # credential by different routes: the engine gets it from the JSON written below, the agent gets it
@@ -153,7 +150,7 @@ else
     # make a misconfigured deploy look like a broken image.
     echo "entrypoint: WARNING - POLSON_AGENT_PLATFORM_KEY is not set." >&2
     echo "entrypoint:           the engine will refuse asset requisition and the agent cannot" >&2
-    echo "entrypoint:           reach a model. Set it with --set-secrets." >&2
+    echo "entrypoint:           reach a model. Pass it as an environment variable." >&2
 fi
 
 # ---------------------------------------------------------------------------------------------
@@ -168,17 +165,17 @@ if [ -n "${POLSON_SEED_PROJECT:-}" ]; then
         echo "entrypoint: seeding project '${POLSON_SEED_PROJECT}'"
         # POLSON_SEED_TEST=1 seeds the workflow as a framework evaluation: the agent reports
         # friction and gaps in findings.md alongside the artwork. Any non-empty value turns it on,
-        # because Cloud Run environment values are strings and "0" reads as true to a shell test.
+        # because environment values are strings and "0" reads as true to a shell test.
         seed_test=""
         if [ "${POLSON_SEED_TEST:-0}" != "0" ] && [ -n "${POLSON_SEED_TEST:-}" ]; then
             seed_test="--test"
         fi
 
-        # Minutes for the whole commission, overriding the workflow's own default. Worth setting on
-        # Cloud Run: a workflow default plus its breaker grace can exceed the **3600s request
-        # timeout**, and then the wall kills the run before the breaker halts it cleanly — the exact
-        # failure the breaker exists to replace. `comic_studio` defaults to 90, putting its breaker
-        # at 105 against a 60-minute ceiling.
+        # Minutes for the whole commission, overriding the workflow's own default. Worth setting where
+        # the host caps how long a request may run: a workflow default plus its breaker grace can
+        # exceed the cap, and then the wall kills the run before the breaker halts it cleanly — the
+        # exact failure the breaker exists to replace. `comic_studio` defaults to 90, putting its
+        # breaker at 105 minutes.
         seed_deadline=""
         if [ -n "${POLSON_SEED_DEADLINE:-}" ]; then
             seed_deadline="--deadline ${POLSON_SEED_DEADLINE}"
@@ -211,19 +208,15 @@ fi
 # during the stdio handshake, the container log shows only the Python side's
 # `McpError: Connection closed` and nothing about the cause.
 #
-# Cloud Run has no `exec` into a running instance. The way to look is a **Cloud Run job** on the
-# same image, which needs no rebuild and does not disturb the service:
+# To look, run the same image once with a shell instead of the server, which needs no rebuild:
 #
-#     gcloud run jobs create polson-debug --region <region> #       --image "$(gcloud run services describe <service> --region <region> #                    --format='value(spec.template.spec.containers[0].image)')" #       --command /bin/sh --args="^:^-c:<shell to run>"
-#     gcloud run jobs execute polson-debug --region <region> --wait
-#
-# Then read the job's logs. Delete the job when done.
+#     docker run --rm --entrypoint /bin/sh <image> -c 'cat /app/bin/cli/Polson-CLI*.log'
 
 # ---------------------------------------------------------------------------------------------
 # 3. Serve.
 # ---------------------------------------------------------------------------------------------
-# Cloud Run supplies $PORT and expects the process to listen on it and on 0.0.0.0 — binding
-# 127.0.0.1 is the classic way to get a container that passes locally and fails its health check.
+# Listens on $PORT (8080 unless the host supplies another) and on 0.0.0.0 — binding 127.0.0.1 is the
+# classic way to get a container that passes locally and fails its host's health check.
 #
 # `exec` so uvicorn becomes PID 1 and receives SIGTERM directly. Without it the shell holds PID 1,
 # swallows the signal, and every revision takes the full shutdown grace period to go away.

@@ -1,20 +1,16 @@
-# Polson — the ADK studio runtime, as one container.
+# Polson — the ADK studio runtime, as one container: the .NET engine, the agent runtime, and the web layer
+# a visitor watches it through.
 #
-# Built by Cloud Build, not locally:
-#
-#     gcloud run deploy <service> --source . --region <region> --project <project>
-#
-# **Nothing here needs a local Docker engine.** `--source .` uploads the tree (see `.gcloudignore`)
-# and builds remotely.
-#
-# It lives at the repository root because Cloud Build looks for `Dockerfile` at the root of the
-# build context, and the context has to be the root anyway: the .NET build needs `nuget.config`,
-# `Directory.Build.props` and the whole of `src/`.
+# **The build context is the repository root**, because the .NET build needs `nuget.config`,
+# `Directory.Build.props` and the whole of `src/`. Keep out of it what `.gitignore` keeps out of git
+# (virtualenvs, `bin/`, IDE state, any `appsettings.json` or `*.env`) and the tracked bulk the image has no use
+# for (`reference/`, 1.4 GB, and `tests/`). **Never `docs/` and never `*.md`:** both are build inputs, as the
+# guard in stage 1 explains.
 #
 # ---------------------------------------------------------------------------------------------
 # Why the engine is built rather than copied
 # ---------------------------------------------------------------------------------------------
-# `bin/` is gitignored, so `--source .` would not upload it. That turns out to be the right
+# `bin/` is gitignored and stays out of the context. That turns out to be the right
 # constraint rather than an obstacle: the local build is **588 MB**, of which **550 MB is
 # `runtimes/`** — native assets for every RID NuGet knows about. Publishing for `linux-x64` keeps
 # one platform's natives and discards the rest.
@@ -50,7 +46,7 @@ COPY docs/ ./docs/
 RUN test -n "$(ls docs/manuals/*.md 2>/dev/null)" \
     || { echo 'FATAL: docs/manuals/*.md is empty or missing.' >&2; \
          echo '       These are EmbeddedResource inputs for Polson.MCPServer, not docs.' >&2; \
-         echo '       Check .gcloudignore is not excluding docs/.' >&2; exit 1; }
+         echo '       Check the build context ignore file is not excluding docs/.' >&2; exit 1; }
 
 # `RestoreLockedMode=true` matches what CLAUDE.md §7 requires of CI: every project carries a
 # committed `packages.lock.json`, and a restore that would have to re-resolve fails here rather
@@ -220,8 +216,8 @@ ENV DOTNET_ROOT=/usr/share/dotnet \
 #                   Sinhala, Thai, Lao, Khmer, Myanmar, Hebrew, Ethiopic, Georgian, Armenian and more.
 #   noto-extra      69 MB. Those scripts' extra weights and display cuts.
 #
-# About 260 MB downloaded. Fonts live in the image, not in the instance's in-memory disk, so this
-# costs build time and image size, not Cloud Run memory.
+# About 260 MB downloaded. Fonts live in the image, not on a disk written at runtime, so this
+# costs build time and image size, not memory on a host whose writable disk is in memory.
 #
 # `fonts-urw-base35` was considered and rejected as redundant: it is the Type 1 ancestor of the
 # same URW lineage TeX Gyre extends, so it would add 15 MB of near-duplicates.
@@ -343,7 +339,7 @@ COPY src/speech/ ./src/speech/
 COPY docker-entrypoint.sh /usr/local/bin/polson-entrypoint
 RUN chmod +x /usr/local/bin/polson-entrypoint
 
-# Non-root, and owning the directories written at runtime. Cloud Run does not require this, but a
+# Non-root, and owning the directories written at runtime. No host requires this, but a
 # process that never needs root should not have it.
 # The console writes a runtime-config file into its own package directory at every startup, and
 # as a non-root user that fails:
@@ -374,7 +370,7 @@ USER polson
 # stdin/stdout contract the engine uses, so a missing system library fails **the build**, naming itself,
 # rather than the first `Face.detect` a visitor makes.
 #
-# The `.glb` files are gitignored, so `--source .` never uploads them and the engine stage published only
+# The `.glb` files are gitignored, so they are not in the build context and the engine stage published only
 # `Library/README.md`; they are fetched straight into `/app/bin/cli/Library`, which is where the engine
 # looks (beside its own assembly).
 #
@@ -410,22 +406,11 @@ ENV POLSON_CLI_DLL=/app/bin/cli/Polson.CLI.dll \
 # ---------------------------------------------------------------------------------------------
 # What does not survive an instance
 # ---------------------------------------------------------------------------------------------
-# `/app/projects` and `/app/adk_agent/apps` are written at runtime and are **ephemeral**: a project
-# created by a visitor dies with the container. That is acceptable for a demo where one session
-# does one brief, and wrong for anything else.
-#
-# The artifact store has the same problem: `main.py` defaults it to `file://`, which here is that
-# same ephemeral disk, so version history dies with the instance too.
-#
-# `gs://<bucket>` is the fix and is **not usable yet**: `GcsArtifactService.__init__` does
-# `from google.cloud import storage`, and `google-cloud-storage` is not in `requirements.txt` — we
-# install `google-adk[mcp]`, while GCS lives in ADK's `[gcp]` extra. The import is lazy, so passing
-# a `gs://` URI fails at startup with ModuleNotFoundError rather than at build. Add the package to
-# `requirements.in` and recompile the lock before reaching for it. (Note too that only the bucket
-# name is read — a path after it is silently discarded.)
-#
-# Sessions have the same shape: `POLSON_SESSION_SERVICE_URI`, and `sqlite://` on ephemeral disk buys
-# nothing here.
+# `/app/projects` and `/app/adk_agent/apps` are written at runtime and die with the container, and so does
+# the artifact store, which `main.py` defaults to `file://` on that same disk. Mount volumes over them, or
+# point the stores elsewhere: `POLSON_ARTIFACT_SERVICE_URI` (`gs://<bucket>` works; only the bucket name is
+# read, so a path after it is discarded), `POLSON_MIRROR_URI` for the project directories, and
+# `POLSON_SESSION_SERVICE_URI` for sessions, which are otherwise in memory and cannot be resumed.
 
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/polson-entrypoint"]

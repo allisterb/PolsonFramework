@@ -3,9 +3,8 @@
 A second Google agent runtime for the studio, alongside the Antigravity SDK. The feasibility brief
 and the verification behind every claim here are kept out of the repository, in `docs/internal/`.
 
-**Status: deployed and drawing on Cloud Run** (private URL), and running locally. One app per project, created dynamically, single- and
-multi-agent both working end to end against the real engine. The Dockerfile exists and is unbuilt;
-the `src/webapp` UI mount is not written.
+**Status: running locally and as a hosted service.** One app per project, created dynamically, single- and
+multi-agent both working end to end against the real engine. The `src/webapp` UI mount is not written.
 
 ## What is here
 
@@ -364,186 +363,95 @@ python-adk/Scripts/python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 -
 to ADK's console at `/dev-ui/`, and the REST API is under `/apps/{app_name}/...`, with `/list-apps`
 enumerating what is available. Projects created while it runs appear without a restart.
 
-## Deploying
+## Running it as a container
 
-The image is built by **Cloud Build, not locally** — `--source .` uploads the tree and builds
-remotely, so no Docker engine is needed on a developer machine at any point.
+**[`Dockerfile`](../../Dockerfile)** builds the whole studio as one image: the .NET engine, this runtime,
+and the web layer at `/studio`. The build context is the repository root, since the .NET build needs
+`nuget.config`, `Directory.Build.props` and all of `src/`. Keep out of the context what `.gitignore`
+keeps out of git, plus `reference/` (1.4 GB) and `tests/`. **Never exclude `docs/` or `*.md`.** Both
+are build inputs: the manuals and the workflow templates are embedded resources, and an MSBuild glob
+that matches nothing is not an error, so the build would succeed and the engine die at startup. A
+guard in stage 1 fails the build instead.
 
-```bash
-gcloud run deploy <service> --source . \
-  --project <project> --region <region> --allow-unauthenticated \
-  --set-secrets POLSON_AGENT_PLATFORM_KEY=polson-agent-key:latest
-```
-
-> [!IMPORTANT]
-> **The engine's settings are configured through `POLSON_*` variables, which the entrypoint writes
-> into `appsettings.json` at start.** The .NET side reads that file and nothing else —
-> `Runtime.LoadConfigFile` uses `AddJsonFile` with no `AddEnvironmentVariables` — so this is the only
-> route, and until 2026-09-08 the entrypoint wrote the credential alone. Everything below was
-> therefore *unreachable* on a deployment rather than merely defaulted, which is a failure that looks
-> exactly like a working configuration.
->
-> | variable | setting | note |
-> | :--- | :--- | :--- |
-> | `POLSON_AGENT_PLATFORM_KEY` | `ApiKeys:GoogleAgentPlatform` | the secret; also feeds the Python half |
-> | `POLSON_PARALLEL_KEY` | `ApiKeys:Parallel` | **without it research is silently disabled** |
-> | `POLSON_ASSETS_BUDGET` | `Assets:Budget` | generations **per server run** — one container, every project |
-> | `POLSON_ASSETS_MODEL` · `POLSON_ASSETS_CACHE_DIR` | `Assets:*` | |
-> | `POLSON_DOCUMENTS_BUDGET` · `_MODEL` · `_CACHE_DIR` | `Documents:*` | |
-> | `POLSON_PHOTOS_BUDGET` · `_ALLOWED_HOSTS` · `_USER_AGENT` | `Photos:*` | |
-> | `POLSON_RESEARCH_BUDGET` · `_PROCESSOR` · `_ARCHIVE_DIR` | `Research:*` | |
-> | `POLSON_SERVER_TIMEOUT_SECONDS` | `Server:DefaultTimeoutSeconds` | |
->
-> An unset variable writes no key, so defaults still apply. A numeric one that is not a number is
-> **reported to stderr and dropped** rather than written through — `int.TryParse` would leave zero,
-> and a budget of zero disables the surface outright, so a typo would present as "requisition is
-> broken" with nothing saying why. `test_entrypoint.py` runs the real generator extracted from the
-> script, and fails if the engine gains a setting the container cannot set.
-
-> [!IMPORTANT]
-> **If you reach a private service through `gcloud run services proxy`, set `POLSON_ALLOW_ORIGINS`
-> or every form submission is refused.** ADK's CSRF middleware compares the request's `Origin`
-> against the allowed list, and through the proxy the browser's origin is `http://127.0.0.1:8080` —
-> genuinely a different origin from the service's own host, so it is refused with
-> `Forbidden: origin not allowed`.
->
-> **It looks like a broken deploy rather than a config gap**, because a *browser* only sends `Origin`
-> on the POST: the form loads perfectly at `/new`, and submitting it fails. Nothing in the log
-> explains it, because the refusal happens in middleware before any of our handlers run.
->
-> ```bash
-> gcloud run services update <service> --project <project> --region <region> \
->   --update-env-vars "^;^POLSON_ALLOW_ORIGINS=http://127.0.0.1:8080,http://localhost:8080"
-> ```
->
-> **`^;^` is not decoration.** `--update-env-vars` splits on commas, so without it this value becomes
-> one variable holding `http://127.0.0.1:8080` and a second bogus one named `http://localhost:8080`.
-> The prefix makes `;` the separator for the whole argument, leaving commas inside the value alone.
->
-> A public deployment reached at its own `run.app` URL needs none of this — the origin is then the
-> service's own host. This is a proxy-only requirement, which is why it is easy to meet for the first
-> time long after the deploy that "worked".
-
-> [!IMPORTANT]
-> **Set `POLSON_SELF_URL` to the service's own URL, or a run nobody is watching all but stops.** A commission runs
-> as a background task, and on Cloud Run's default request-based billing an instance has CPU only while a request
-> is in flight: measured on 4 vCPU, a background loop got 0.3 million iterations per 10 s with no request open
-> against 170–188 million with one. While a run works, `keepalive.py` holds a request open to `POLSON_SELF_URL`,
-> so the run keeps the CPU and the instance still scales to zero when idle. It needs:
->
-> - **`--max-instances=1`**, so the held request reaches the instance doing the work;
-> - **`roles/run.invoker` for the runtime service account** while the service is private (it sends an identity
->   token in `X-Serverless-Authorization`); a public service behind `POLSON_BASIC_AUTH` needs nothing more.
->
-> Unset, the server says `keepalive off` at startup.
-
-> [!NOTE]
-> **`POLSON_ARTIFACT_SERVICE_URI=gs://<bucket>` works, and on Cloud Run it should be set.**
-> `GcsArtifactService.__init__` does a lazy `from google.cloud import storage`, so this used to be a
-> `ModuleNotFoundError` at service construction — during startup, not at image build. It is no longer:
-> `google-cloud-storage` is pinned in `requirements.in` and in the lock.
->
-> Left `file://` on Cloud Run, the version history dies with the instance, and instances are replaced
-> without warning — see `mirror.py`, which exists because that happened twice in one day.
->
-> Note also that only the **bucket name** is read — `bucket_name = parsed_uri.netloc` — so any path
-> after it (`gs://bucket/prefix`) is silently discarded rather than honoured.
-
-Three files make that work, and each exists for a reason worth knowing.
-
-**[`Dockerfile`](../../Dockerfile)** at the repository root, because Cloud Build looks for it at the
-root of the context — and the context must be the root anyway, since the .NET build needs
-`nuget.config`, `Directory.Build.props` and all of `src/`.
-
-It **builds the engine from source** rather than copying `bin/cli`. Two reasons, either sufficient:
-`bin/` is gitignored so `--source .` would never upload it, and the local build is **588 MB** of
-which **550 MB is `runtimes/`** — native assets for every RID NuGet knows. Publishing for
-`linux-x64` keeps one platform's. Restore runs with `RestoreLockedMode=true`, matching what
-`CLAUDE.md` §7 asks of CI.
-
-The .NET runtime arrives by `COPY --from=mcr.microsoft.com/dotnet/runtime:10.0`, not by piping
-`dotnet-install.sh` into a shell — same bits from a tagged image, without an unreviewed download
-executing at build time. The base is `python:3.13-slim` rather than a .NET image with Python added,
-because `requirements.txt` was compiled `--python-version 3.13` and Debian's own Python is older.
-
-**[`.gcloudignore`](../../.gcloudignore)** is not optional. Without it gcloud generates one that
-includes `.gitignore` — which would still upload **`reference/`, 1.4 GB** of books and third-party
-source, because those are tracked and therefore not gitignored.
+It **builds the engine from source** rather than copying `bin/cli`. `bin/` is gitignored, and the local
+build is **588 MB**, of which **550 MB is `runtimes/`**: native assets for every RID NuGet knows.
+Publishing and keeping `linux-x64` leaves 48 MB. Restore runs with `RestoreLockedMode=true`, as
+`CLAUDE.md` §7 asks of CI. Every system package the image installs is explained beside it, with the
+failure that taught it.
 
 **[`docker-entrypoint.sh`](../../docker-entrypoint.sh)** does the two things the image cannot.
 
 ### The credential cannot be baked in
 
-The .NET engine reads its key from `appsettings.json` beside the DLL and **nowhere else** —
+The .NET engine reads its key from `appsettings.json` beside the DLL and **nowhere else**.
 `Runtime.LoadConfigFile` builds its configuration from `AddJsonFile` alone, with no
 `AddEnvironmentVariables`, which `orchestrator/credentials.py` explains is deliberate: two halves of
 one studio must not be able to authenticate as different identities.
 
 So the entrypoint writes that file at start from `POLSON_AGENT_PLATFORM_KEY`, JSON-escaped, mode
 600, and exports the same value under the names google-genai expects. One secret feeds both halves
-and they cannot disagree. A missing key **warns rather than aborts** — the console still serves, and
+and they cannot disagree. A missing key **warns rather than aborts**: the console still serves, and
 the first thing needing a model fails with a message naming the variable, because a misconfigured
-deploy should not look like a broken image.
+container should not look like a broken image.
+
+> [!IMPORTANT]
+> **The engine's settings are configured through `POLSON_*` variables, which the entrypoint writes
+> into `appsettings.json` at start.** It is the only route, and until 2026-09-08 the entrypoint wrote
+> the credential alone, so everything below was *unreachable* in a container rather than merely
+> defaulted, a failure that looks exactly like a working configuration.
+>
+> | variable | setting | note |
+> | :--- | :--- | :--- |
+> | `POLSON_AGENT_PLATFORM_KEY` | `ApiKeys:GoogleAgentPlatform` | the secret; also feeds the Python half |
+> | `POLSON_PARALLEL_KEY` | `ApiKeys:Parallel` | **without it research is silently disabled** |
+> | `POLSON_ASSETS_BUDGET` | `Assets:Budget` | generations **per server run**: one container, every project |
+> | `POLSON_ASSETS_MODEL` · `POLSON_ASSETS_CACHE_DIR` | `Assets:*` | |
+> | `POLSON_DOCUMENTS_BUDGET` · `_MODEL` · `_CACHE_DIR` | `Documents:*` | |
+> | `POLSON_PHOTOS_BUDGET` · `_ALLOWED_HOSTS` · `_USER_AGENT` | `Photos:*` | |
+> | `POLSON_RESEARCH_BUDGET` · `_PROCESSOR` · `_ARCHIVE_DIR` | `Research:*` | |
+> | `POLSON_SERVER_TIMEOUT_SECONDS` | `Server:DefaultTimeoutSeconds` | |
+>
+> The full list is the `SETTINGS` table in the entrypoint. An unset variable writes no key, so
+> defaults still apply. A numeric one that is not a number is **reported to stderr and dropped**
+> rather than written through: `int.TryParse` would leave zero, and a budget of zero disables the
+> surface outright. `test_entrypoint.py` runs the real generator extracted from the script, and fails
+> if the engine gains a setting the container cannot set.
 
 ### What the container will do differently
 
 > [!IMPORTANT]
 > **Fonts.** A slim image ships none, so `Skia.Font.families()` would return empty and every
-> `ctx.font` resolve to nothing. Local runs chose Georgia, and Garamond as *"the highest grade serif
-> available in the environment"* — both Windows faces. The image installs `fonts-dejavu-core`,
-> `fonts-liberation2` (metric-compatible with Arial/Times/Courier) and `fonts-ebgaramond`. **The
-> same brief will therefore be set in different type here than on a developer machine.** That is a
-> consequence of deploying, not a defect.
->
-> `libfontconfig1` is installed alongside because `SkiaSharp.NativeAssets.Linux` requires it; absent
-> it, the native load fails at startup rather than at the first render.
+> `ctx.font` resolve to nothing. The image installs a deliberate set (the Dockerfile lists each and
+> why), and it differs from a Windows machine's: local runs have chosen Georgia and Garamond. **The
+> same brief will therefore be set in different type in the container than on a developer machine.**
+> That is expected, not a defect.
 
 > [!WARNING]
-> **`/app/projects` and `/app/adk_agent/apps` are ephemeral, and the instance can be replaced
-> mid-run.** This is not a scale-to-zero-between-sessions problem: on 2026-09-08 a run twenty minutes
-> in was cut when Cloud Run recycled the instance under it, with memory at 19% and CPU under 4%. It
-> happened twice that day. A project created by a visitor dies with the instance, and so does
-> everything the agent made in it.
->
-> Three settings, each saving something different:
+> **`/app/projects`, `/app/adk_agent/apps` and the default `file://` artifact store are on the
+> container's own disk, and die with it.** Mount volumes over them, or point the stores elsewhere:
 >
 > | | |
 > | :--- | :--- |
-> | `POLSON_ARTIFACT_SERVICE_URI=gs://<bucket>` | ADK's versioned blobs — the renders the model is shown |
-> | `POLSON_MIRROR_URI=gs://<bucket>/mirror` | the project directory a person opens, swept every `POLSON_MIRROR_SECONDS` **while the run is still going** |
-> | `POLSON_SESSION_SERVICE_URI` | sessions, which are otherwise in-memory on Cloud Run and cannot be resumed |
+> | `POLSON_ARTIFACT_SERVICE_URI` | ADK's versioned blobs, the renders the model is shown (`gs://<bucket>` works; only the bucket name is read) |
+> | `POLSON_MIRROR_URI` | the project directory a person opens, swept every `POLSON_MIRROR_SECONDS` **while the run is still going** |
+> | `POLSON_SESSION_SERVICE_URI` | sessions, which are otherwise in memory and cannot be resumed |
 >
 > The middle one is `mirror.py`. It sweeps rather than hooking the writers because the largest writer
-> is the .NET engine — `outFile` and `outSvg` land on disk without this process seeing the write.
+> is the .NET engine: `outFile` and `outSvg` land on disk without this process seeing the write.
 
-`POLSON_SEED_PROJECT` seeds one project at startup so a visitor handed the URL finds something
-rather than an empty app picker. Off by default, since a deployment driven by its own web layer
-should create projects on demand.
+**Behind a proxy whose origin differs from the server's, set `POLSON_ALLOW_ORIGINS`**, or every form
+submission is refused. ADK's CSRF middleware compares a POST's `Origin` against the allowed list, and
+a browser sends `Origin` only on the POST, so the form loads at `/new` and submitting it fails with
+`Forbidden: origin not allowed`, refused in middleware before any of our handlers log anything.
 
-### What it took, and what each failure taught
+**On a host that gives an instance CPU only while a request is open, set `POLSON_SELF_URL`** to the
+server's own URL. A commission runs as a background task; while it works, `keepalive.py` holds a
+request open to that URL so the run keeps the CPU. Unset, the server says `keepalive off` at startup.
 
-Seven deploys. Every failure is recorded in the Dockerfile beside the line that fixes it, because
-each was invisible until it ran:
-
-| failure | cause |
-| :--- | :--- |
-| `gcloud crashed (PermissionError)` on `.vs/*.vsidx` | `.gcloudignore` did not inherit `.gitignore`; Visual Studio held its index open |
-| `error NU1004: runtime identifiers have changed` | `--runtime linux-x64` against RID-less locks; locked mode correctly refused |
-| `fc-cache: not found` | `libfontconfig1` is the library; the tools ship in `fontconfig` |
-| `No frameworks were found: Microsoft.AspNetCore.App` | copied `dotnet/runtime`; `ModelContextProtocol.AspNetCore` needs `dotnet/aspnet` |
-| `CultureInfo..cctor()` crash | copying `/usr/share/dotnet` brings the runtime but not ICU |
-| `KnowledgeCorpus` type initializer threw | `.gcloudignore` excluded `docs/`, which are **EmbeddedResource inputs**, not documentation |
-| `Permission denied on secret` | the runtime service account needed `roles/secretmanager.secretAccessor` |
-
-Three of those were mine misjudging a file by its extension or its name. The `docs/` one is the
-sharpest: an MSBuild glob that matches nothing is not an error, so the build succeeded, embedded zero
-manuals, and died at startup a long way from the cause. There is now a guard in stage 1 that fails
-the build instead.
-
-**Verified end to end on Cloud Run**: all 13 tools present (so the stdio subprocess spawns in the
-sandbox — the risk flagged in the assessment, now closed), `read_file` used first as instructed, a
-render written, peeked, loaded into context, and described accurately. The agent reported the type
-as **DejaVu Serif**, having checked `Skia.Font.has` first.
+`POLSON_SEED_PROJECT` seeds one project at startup so a visitor finds something rather than an empty
+app picker. Off by default, since a server driven by its own web layer should create projects on
+demand. Where the host caps how long a request may run, `POLSON_SEED_DEADLINE` keeps the run's breaker
+inside the cap.
 
 ## Dependency changes
 
